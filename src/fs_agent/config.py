@@ -21,6 +21,9 @@ class Settings(BaseModel):
     )
     llm_model: str = Field(default_factory=lambda: os.getenv("FS_AGENT_LLM_MODEL", "gpt-4o-mini"))
     openai_api_key: str | None = Field(default_factory=lambda: os.getenv("FS_AGENT_OPENAI_API_KEY"))
+    openai_base_url: str | None = Field(
+        default_factory=lambda: os.getenv("FS_AGENT_OPENAI_BASE_URL") or os.getenv("OPENAI_BASE_URL")
+    )
 
 
 @lru_cache(maxsize=1)

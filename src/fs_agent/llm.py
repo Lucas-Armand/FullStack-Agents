@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 
-import httpx
+from openai import OpenAI
 
 from .logger import get_logger
 
@@ -80,66 +80,64 @@ class DummyLLMClient(BaseLLMClient):
 
 
 class OpenAILLMClient(BaseLLMClient):
-    """Minimal OpenAI Chat Completions client."""
+    """OpenAI-compatible client (works with Azure OpenAI / Foundry v1 via base_url)."""
 
-    def __init__(self, api_key: str, model: str, *, timeout: float = 500.0) -> None:
+    def __init__(self, api_key: str, model: str, *, base_url: str | None = None) -> None:
         super().__init__(model)
-        self.api_key = api_key
-        self._client = httpx.Client(timeout=timeout)
+
+        timeout = float(os.getenv("FS_AGENT_OPENAI_TIMEOUT", "60"))
+        max_retries = int(os.getenv("FS_AGENT_OPENAI_MAX_RETRIES", "0"))
+
+        self._client = OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
 
     def generate(self, prompt: str, *, system: str | None = None, temperature: float = 0.2) -> str:
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
+
         try:
-            response = self._client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": self.model,
-                    "messages": messages,
-                    "temperature": temperature,
-                },
+            max_tokens = int(os.getenv("FS_AGENT_OPENAI_MAX_TOKENS", "1200"))
+
+            completion = self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
             )
-            response.raise_for_status()
-        except httpx.HTTPError as exc:  # pragma: no cover - network dependent
-            raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+        except Exception as exc:  # pragma: no cover
+            raise RuntimeError(f"OpenAI/Azure request failed: {exc}") from exc
 
-        payload = response.json()
+        usage = getattr(completion, "usage", None)
+        if usage:
+            self._record_usage(
+                prompt_tokens=getattr(usage, "prompt_tokens", 0),
+                completion_tokens=getattr(usage, "completion_tokens", 0),
+                total_tokens=getattr(usage, "total_tokens", None),
+            )
 
-        # Record token usage reported by the API
-        usage = payload.get("usage", {})
-        self._record_usage(
-            prompt_tokens=usage.get("prompt_tokens", 0),
-            completion_tokens=usage.get("completion_tokens", 0),
-            total_tokens=usage.get("total_tokens"),
-        )
-
-        try:
-            return payload["choices"][0]["message"]["content"].strip()
-        except (KeyError, IndexError) as exc:  # pragma: no cover - defensive
-            raise RuntimeError(f"Malformed OpenAI response: {payload}") from exc
+        return completion.choices[0].message.content.strip()
 
 
 def build_llm_client(provider: str, *, model: str, api_key: str | None) -> BaseLLMClient:
-    """Factory helper based on provider settings."""
-
     provider_lower = provider.lower()
     if provider_lower == "openai":
         if not api_key:
-            logger.warning(
-                "OpenAI provider selected but no API key supplied; falling back to dummy LLM"
-            )
+            logger.warning("OpenAI provider selected but no API key supplied; falling back to dummy LLM")
             return DummyLLMClient(model)
-        return OpenAILLMClient(api_key=api_key, model=model)
+
+        # pega base_url do env (Azure Foundry / Azure OpenAI v1)
+        base_url = os.getenv("FS_AGENT_OPENAI_BASE_URL") or os.getenv("OPENAI_BASE_URL")
+        return OpenAILLMClient(api_key=api_key, model=model, base_url=base_url)
+
     if provider_lower not in {"dummy", "auto"}:
         logger.warning("Unknown LLM provider '%s'; defaulting to dummy client", provider)
     return DummyLLMClient(model)
-
 
 def default_provider_from_env() -> str:
     return os.getenv("FS_AGENT_LLM_PROVIDER", "dummy")
